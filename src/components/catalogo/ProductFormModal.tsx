@@ -567,7 +567,7 @@ export function ProductFormModal({
   const isEditing = Boolean(editingProduct || editingGroup)
 
   return (
-    <Dialog open={isOpen} onOpenChange={onClose}>
+    <Dialog open={isOpen} onOpenChange={(open) => { if (!open) onClose() }}>
       <DialogContent
         showCloseButton={false}
         className="bg-card text-foreground border border-border/80 rounded-2xl shadow-xl overflow-hidden p-0 w-[96vw] sm:max-w-[700px] max-h-[90vh] flex flex-col z-50"

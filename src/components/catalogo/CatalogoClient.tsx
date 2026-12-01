@@ -1,8 +1,8 @@
 'use client'
 
-import { useState, useMemo, useTransition, useRef, useEffect } from 'react'
+import { useState, useMemo, useTransition, useRef, useEffect, useCallback } from 'react'
 import Link from 'next/link'
-import { useRouter } from 'next/navigation'
+import { useRouter, useSearchParams } from 'next/navigation'
 import { 
   Plus, 
   Search, 
@@ -101,6 +101,7 @@ export function CatalogoClient({
   categoriasIniciales = [] 
 }: CatalogoClientProps) {
   const router = useRouter()
+  const searchParams = useSearchParams()
   const { is3D, isBG } = useBusiness()
   const [productos, setProductos] = useState<ProductoItem[]>(initialProductos)
   const [categorias, setCategorias] = useState<CategoriaItem[]>(categoriasIniciales)
@@ -466,14 +467,28 @@ export function CatalogoClient({
   }
 
   // Open Create Modal
-  const handleOpenCreate = () => {
+  const handleOpenCreate = useCallback(() => {
     setEditingProduct(null)
     setEditingGroup(null)
     setPresetBaseName(undefined)
     setPresetCategoria(undefined)
     setPresetVariantName(undefined)
     setOpenModal(true)
-  }
+  }, [])
+
+  // Abrir modal de Nuevo Producto desde Topbar (evento custom o query ?new=true)
+  useEffect(() => {
+    const onOpenNewProduct = () => handleOpenCreate()
+    window.addEventListener('nova:open-new-product', onOpenNewProduct)
+    return () => window.removeEventListener('nova:open-new-product', onOpenNewProduct)
+  }, [handleOpenCreate])
+
+  useEffect(() => {
+    if (searchParams.get('new') === 'true') {
+      handleOpenCreate()
+      router.replace('/catalogo', { scroll: false })
+    }
+  }, [searchParams, handleOpenCreate, router])
 
   // Open Edit Modal for Single Product or Specific Variant
   const handleOpenEdit = (p: ProductoItem) => {

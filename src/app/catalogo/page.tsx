@@ -1,3 +1,4 @@
+import { Suspense } from 'react'
 import { getProductos } from '@/actions/productos'
 import { getCategorias } from '@/actions/categorias'
 import { CatalogoClient } from '@/components/catalogo/CatalogoClient'
@@ -10,6 +11,10 @@ export default async function CatalogoPage() {
     getCategorias(),
   ])
 
-  return <CatalogoClient productos={productos} categoriasIniciales={categorias} />
+  return (
+    <Suspense fallback={<div className="p-8 text-center text-muted-foreground text-xs font-mono">Cargando catálogo...</div>}>
+      <CatalogoClient productos={productos} categoriasIniciales={categorias} />
+    </Suspense>
+  )
 }
 

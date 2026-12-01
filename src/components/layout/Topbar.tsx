@@ -51,7 +51,7 @@ export function Topbar({ onOpenMobileMenu }: TopbarProps) {
       return { section: 'Almacén', title: 'Inventario de Filamentos', actionLabel: 'Nueva Bobina', actionHref: '/catalogo/inventario' }
     }
     if (pathname.startsWith('/catalogo')) {
-      return { section: 'Catálogo', title: is3D ? 'Modelos 3D' : 'Juegos de Mesa', actionLabel: 'Nuevo Producto', actionHref: '/catalogo' }
+      return { section: 'Catálogo', title: is3D ? 'Modelos 3D' : 'Juegos de Mesa', actionLabel: 'Nuevo Producto', actionHref: '/catalogo?new=true' }
     }
     if (pathname.startsWith('/finanzas')) {
       return { section: 'Finanzas', title: 'Control Financiero', actionLabel: 'Nuevo Movimiento', actionHref: '/finanzas' }
@@ -129,6 +129,13 @@ export function Topbar({ onOpenMobileMenu }: TopbarProps) {
         {actionHref && (
           <Link
             href={actionHref}
+            onClick={(e) => {
+              const normalizedPath = pathname.replace(/\/$/, '') || '/'
+              if (normalizedPath === '/catalogo' && actionHref === '/catalogo?new=true') {
+                e.preventDefault()
+                window.dispatchEvent(new CustomEvent('nova:open-new-product'))
+              }
+            }}
             className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-primary text-primary-foreground hover:bg-primary/90 text-xs font-medium shadow-none transition-all active:scale-[0.98] cursor-pointer"
           >
             <Plus className="h-3.5 w-3.5 stroke-[2.2]" />
