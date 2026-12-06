@@ -40,7 +40,8 @@ import {
   ArrowUpRight,
   ArrowDownRight,
   Zap,
-  Users
+  Users,
+  AlertTriangle
 } from 'lucide-react'
 import {
   Area,
@@ -77,6 +78,7 @@ import { CompromisosBlindadosSection } from './CompromisosBlindadosSection'
 import { KpiExplainerModal } from '@/components/ui/KpiExplainerModal'
 import { KpiInfoTrigger } from '@/components/ui/KpiInfoTrigger'
 import type { BlindadoFormData } from './AddBlindadoModal'
+import type { ProyeccionTesoreria } from '@/services/finance/tesoreria.service'
 
 // =========================================================================
 // INTERFACES Y TIPOS
@@ -363,8 +365,13 @@ export function CashFlowHubView({
   const searchParams = useSearchParams()
   const { isBG } = useBusiness()
 
-  const formatCurrency = (val: number) =>
-    `S/\u00A0${val.toLocaleString('es-PE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+  const formatCurrency = (val: number) => {
+    const absFormatted = Math.abs(val).toLocaleString('es-PE', {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2
+    })
+    return val < 0 ? `-S/\u00A0${absFormatted}` : `S/\u00A0${absFormatted}`
+  }
 
   // =========================================================================
   // NAVEGACIÓN Y PERSISTENCIA DE PESTAÑAS (URL SEARCH PARAM)
@@ -421,9 +428,38 @@ export function CashFlowHubView({
   }, [datosPresupuesto?.partidasPlan])
 
   // =========================================================================
-  // NIVEL 1: MOTOR REACTIVO UNIFICADO DE LIQUIDEZ Y BLINDAJE (USEMEMO)
+  // PROYECCIÓN OFICIAL DE TESORERÍA (BACKEND: HOY VS. FIN DE MES)
   // =========================================================================
-  // 1. Saldo contable real proveniente de transacciones acumuladas
+  const [tesoreriaBackend, setTesoreriaBackend] = useState<ProyeccionTesoreria | null>(
+    () => datosPresupuesto?.proyeccionTesoreria ?? null
+  )
+
+  useEffect(() => {
+    if (datosPresupuesto?.proyeccionTesoreria) {
+      setTesoreriaBackend(datosPresupuesto.proyeccionTesoreria)
+    }
+  }, [datosPresupuesto?.proyeccionTesoreria])
+
+  const refreshTesoreria = useCallback(async () => {
+    try {
+      const negocioParam = isBG ? 'BG' : '3D'
+      const res = await fetch(`/api/finanzas/tesoreria?negocio=${negocioParam}`, {
+        cache: 'no-store'
+      })
+      if (!res.ok) return
+      const json = await res.json()
+      if (json?.success && json?.tesoreria) {
+        setTesoreriaBackend(json.tesoreria)
+      }
+    } catch (err) {
+      console.error('Error refrescando tesorería desde backend:', err)
+    }
+  }, [isBG])
+
+  // =========================================================================
+  // NIVEL 1: MOTOR REACTIVO UNIFICADO DE LIQUIDEZ Y BLINDAJE (BACKEND-FIRST)
+  // =========================================================================
+  // 1. Realidad a día de HOY (consumida del motor de tesorería del backend)
   const totalCobradoVentas = useMemo(() => {
     return ventas.reduce((acc, v) => acc + (v.montoPagado || 0), 0)
   }, [ventas])
@@ -432,21 +468,21 @@ export function CashFlowHubView({
     return ingresosDirectos.reduce((acc, i) => acc + (i.monto || 0), 0)
   }, [ingresosDirectos])
 
-  const totalIngresosCobrados = useMemo(() => {
-    return totalCobradoVentas + totalIngresosDirectos
-  }, [totalCobradoVentas, totalIngresosDirectos])
+  const totalIngresosCobrados = tesoreriaBackend
+    ? tesoreriaBackend.totalIngresosCobrados
+    : totalCobradoVentas + totalIngresosDirectos
 
-  const totalEgresos = useMemo(() => {
-    return egresos.reduce((acc, e) => acc + (e.costoTotal || 0), 0)
-  }, [egresos])
+  const totalEgresos = tesoreriaBackend
+    ? tesoreriaBackend.totalEgresosPagados
+    : egresos.reduce((acc, e) => acc + (e.costoTotal || 0), 0)
 
-  const cuentasPorCobrar = useMemo(() => {
-    return ventas.reduce((acc, v) => acc + (v.saldoPendiente || 0), 0)
-  }, [ventas])
+  const cuentasPorCobrar = tesoreriaBackend
+    ? tesoreriaBackend.cuentasPorCobrar
+    : ventas.reduce((acc, v) => acc + (v.saldoPendiente || 0), 0)
 
-  const saldoNetoCaja = useMemo(() => {
-    return totalIngresosCobrados - totalEgresos
-  }, [totalIngresosCobrados, totalEgresos])
+  const saldoNetoCaja = tesoreriaBackend
+    ? tesoreriaBackend.saldoHoy
+    : totalIngresosCobrados - totalEgresos
 
   // =========================================================================
   // CONTROL DE AMORTIZACIÓN DEL PRÉSTAMO BCP & DATOS BASE
@@ -484,8 +520,8 @@ export function CashFlowHubView({
     )
   }, [partidas])
 
-  // 2. Motor reactivo de total blindado (Préstamo BCP pendiente + partidas blindadas)
-  const totalBlindado = useMemo(() => {
+  // 2. Motor de tesorería: compromisos pendientes y proyección real a fin de mes (backend)
+  const totalBlindadoFallback = useMemo(() => {
     const bcpMonto = tienePrestamoBCP && !estaCuotaPagada ? bcpData.montoCuota : 0
     const sumaPartidas = partidasBlindadas
       .filter(p => !p.pagado)
@@ -493,15 +529,51 @@ export function CashFlowHubView({
     return bcpMonto + sumaPartidas
   }, [tienePrestamoBCP, estaCuotaPagada, bcpData.montoCuota, partidasBlindadas])
 
+  const totalBlindado = tesoreriaBackend
+    ? tesoreriaBackend.pendienteFinDeMes
+    : totalBlindadoFallback
+
   const totalBlindadoPendiente = totalBlindado
 
-  // 3. Ecuación de liquidez pura en tiempo real
-  const gastoLibreHoy = useMemo(() => {
-    return Math.max(0, saldoNetoCaja - totalBlindado)
-  }, [saldoNetoCaja, totalBlindado])
+  // 3. Realidad proyectada a FIN DE MES (sin recortar a cero cuando existe déficit)
+  const saldoProyectadoFinDeMes = tesoreriaBackend
+    ? tesoreriaBackend.saldoProyectadoFinDeMes
+    : saldoNetoCaja - totalBlindadoPendiente
+
+  const gastoLibreHoy = tesoreriaBackend
+    ? tesoreriaBackend.gastoLibreHoy
+    : Math.max(0, saldoProyectadoFinDeMes)
+
+  const deficitFinDeMes = tesoreriaBackend
+    ? tesoreriaBackend.deficitFinDeMes
+    : Math.max(0, -saldoProyectadoFinDeMes)
+
+  const estadoFinDeMes = tesoreriaBackend
+    ? tesoreriaBackend.estadoFinDeMes
+    : saldoProyectadoFinDeMes < 0
+      ? 'DEFICIT'
+      : saldoProyectadoFinDeMes === 0 && totalBlindadoPendiente > 0
+        ? 'AJUSTADO'
+        : 'CUBIERTO'
+
+  const saldoProyectadoConPorCobrar = tesoreriaBackend
+    ? tesoreriaBackend.saldoProyectadoConPorCobrar
+    : saldoNetoCaja + cuentasPorCobrar - totalBlindadoPendiente
+
+  const faltanteConPorCobrar = tesoreriaBackend
+    ? tesoreriaBackend.faltanteConPorCobrar
+    : Math.max(0, -saldoProyectadoConPorCobrar)
+
+  const porcentajeCoberturaHoy = tesoreriaBackend
+    ? tesoreriaBackend.porcentajeCoberturaHoy
+    : totalBlindadoPendiente <= 0
+      ? 100
+      : Number(Math.min(100, Math.max(0, (saldoNetoCaja / totalBlindadoPendiente) * 100)).toFixed(1))
+
+  const fechaCorteFinDeMes = tesoreriaBackend?.fechaCorteFinDeMes || 'Fin de mes'
 
   // Desglose dinámico de fondos blindados para la tarjeta de KPI
-  const desgloseBlindados = useMemo(() => {
+  const desgloseBlindadosFallback = useMemo(() => {
     const items: string[] = []
     if (tienePrestamoBCP && !estaCuotaPagada) {
       items.push(`Cuota BCP (${formatCurrency(bcpData.montoCuota)})`)
@@ -512,8 +584,10 @@ export function CashFlowHubView({
         items.push(`${p.concepto} (${formatCurrency(Number(p.monto ?? p.presupuesto ?? 0))})`)
       })
     if (items.length === 0) return 'Sin compromisos blindados pendientes'
-    return `${items.join(' + ')} comprometidos`
+    return `${items.join(' + ')} por pagar`
   }, [tienePrestamoBCP, estaCuotaPagada, bcpData.montoCuota, partidasBlindadas])
+
+  const desgloseBlindados = tesoreriaBackend?.desgloseTexto || desgloseBlindadosFallback
 
   // Handlers para agregar, editar y eliminar partidas blindadas con persistencia inmediata
   const handleSavePartidaBlindada = async (formData: BlindadoFormData) => {
@@ -547,6 +621,7 @@ export function CashFlowHubView({
           pagado: false,
           negocio: isBG ? 'BG' : '3D'
         })
+        await refreshTesoreria()
       } catch (err) {
         console.error('Error al guardar partida blindada en BD:', err)
       }
@@ -580,6 +655,7 @@ export function CashFlowHubView({
           pagado: false,
           negocio: isBG ? 'BG' : '3D'
         })
+        await refreshTesoreria()
       } catch (err) {
         console.error('Error al guardar nueva partida blindada en BD:', err)
       }
@@ -591,6 +667,7 @@ export function CashFlowHubView({
     toast.success('Compromiso eliminado. Fondos liberados.')
     try {
       await eliminarPartidaPresupuesto(id)
+      await refreshTesoreria()
     } catch (err) {
       console.error('Error al eliminar partida blindada de BD:', err)
     }
@@ -1214,6 +1291,7 @@ export function CashFlowHubView({
     debounceTimerRef.current[id] = setTimeout(async () => {
       try {
         await actualizarPresupuestoPartida(id, nuevoPresupuesto)
+        await refreshTesoreria()
         setSavedIndicators(prev => ({ ...prev, [id]: true }))
         setTimeout(() => {
           setSavedIndicators(prev => ({ ...prev, [id]: false }))
@@ -1223,7 +1301,7 @@ export function CashFlowHubView({
         // En caso de fallo de red, se mantiene el estado en memoria
       }
     }, 400)
-  }, [router])
+  }, [router, refreshTesoreria])
 
   // Modificación in-line reactiva
   const handleUpdatePresupuestoInline = (id: string, rawVal: string) => {
@@ -1265,6 +1343,7 @@ export function CashFlowHubView({
 
     setPartidas(next)
     await conmutarTipoPartidaPresupuesto(id, nuevoTipo)
+    await refreshTesoreria()
     router.refresh()
   }
 
@@ -1286,6 +1365,7 @@ export function CashFlowHubView({
       toast.success(`Gasto "${item.concepto}" marcado como pagado`)
     }
     await togglePagadoPartidaPresupuesto(id, nuevoEstado)
+    await refreshTesoreria()
     router.refresh()
   }
 
@@ -1294,6 +1374,7 @@ export function CashFlowHubView({
     const next = partidas.filter(p => p.id !== id)
     setPartidas(next)
     await eliminarPartidaPresupuesto(id)
+    await refreshTesoreria()
     router.refresh()
     toast.info(`Partida "${concepto}" eliminada del plan`)
   }
@@ -1303,6 +1384,7 @@ export function CashFlowHubView({
     const res = await restablecerPlanBaseDB('3D')
     if (res.success) {
       toast.success('Plan de gastos restaurado a valores base del taller')
+      await refreshTesoreria()
       router.refresh()
     } else {
       toast.error('Error al restaurar el plan base en la base de datos')
@@ -1339,6 +1421,7 @@ export function CashFlowHubView({
 
       setPartidas(next)
       await guardarPlanPresupuestoCompleto(next)
+      await refreshTesoreria()
       router.refresh()
       toast.success(`Cuota ${siguienteCuotaNum}/24 registrada exitosamente en Egresos`)
     } catch (err: any) {
@@ -1458,6 +1541,7 @@ export function CashFlowHubView({
 
     setPartidas(nextPartidas)
     await guardarPlanPresupuestoCompleto(nextPartidas)
+    await refreshTesoreria()
     router.refresh()
     setModalOpen(false)
   }
@@ -1489,10 +1573,10 @@ export function CashFlowHubView({
             </h1>
           </div>
           <p className="text-xs text-muted-foreground leading-relaxed pl-11 hidden sm:block">
-            Centro de control unificado: balance real de caja, compromisos blindados y capacidad de gasto libre en tiempo real.
+            Centro de control unificado: caja real hoy, compromisos pendientes y proyección financiera a fin de mes.
           </p>
           <p className="text-xs text-muted-foreground leading-relaxed pl-11 sm:hidden">
-            Balance real de caja, compromisos blindados y gasto libre en tiempo real.
+            Caja real hoy, compromisos pendientes y proyección a fin de mes.
           </p>
         </div>
 
@@ -1575,20 +1659,23 @@ export function CashFlowHubView({
       </div>
 
       {/* ========================================================================= */}
-      {/* NIVEL 1: TRÍPTICO DE LIQUIDEZ Y DIAGNÓSTICO FINANCIERO (KPIS FIJOS)       */}
+      {/* NIVEL 1: TRÍPTICO DE LIQUIDEZ (REALIDAD HOY VS. PROYECCIÓN FIN DE MES)    */}
       {/* ========================================================================= */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-5">
         
-        {/* Tarjeta 1 - Saldo Real en Caja */}
+        {/* Tarjeta 1 - Realidad a día de HOY (Dinero físico disponible ahora mismo) */}
         <div className="bg-card border border-border rounded-2xl p-5 shadow-xs flex flex-col justify-between group hover:border-primary/40 transition-all">
-          <div className="flex items-center justify-between text-muted-foreground">
+          <div className="flex items-center justify-between text-muted-foreground gap-2">
             <div className="flex items-center gap-1.5 min-w-0">
               <span className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground truncate">
-                SALDO NETO EN CAJA
+                CAJA REAL HOY
+              </span>
+              <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-md bg-secondary text-foreground/80 shrink-0">
+                Hoy
               </span>
               <KpiInfoTrigger
                 onClick={() => setSelectedKpiExplainer('finanzas_saldo_caja')}
-                title="Ver fórmula y auditoría de saldo de caja"
+                title="Ver fórmula y auditoría de caja real hoy"
               />
             </div>
             <div className="p-2 rounded-lg bg-secondary text-primary shrink-0">
@@ -1601,59 +1688,163 @@ export function CashFlowHubView({
             </div>
           </div>
           <div className="text-xs text-muted-foreground leading-normal">
-            Ingresos {formatCurrency(totalIngresosCobrados)} - Egresos {formatCurrency(totalEgresos)} • +{formatCurrency(cuentasPorCobrar)} por cobrar
+            Ingresos {formatCurrency(totalIngresosCobrados)} - Egresos {formatCurrency(totalEgresos)}
+            {cuentasPorCobrar > 0 ? ` • +${formatCurrency(cuentasPorCobrar)} por cobrar` : ''}
           </div>
         </div>
 
-        {/* Tarjeta 2 - Fondos Blindados del Mes */}
+        {/* Tarjeta 2 - Compromisos pendientes por pagar antes de fin de mes */}
         <div className="bg-card border border-amber-500/30 rounded-2xl p-5 shadow-xs flex flex-col justify-between relative group hover:border-amber-500/50 transition-all">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 min-w-0">
               <span className="text-[11px] font-semibold text-amber-800 dark:text-amber-300 uppercase tracking-wider truncate">
-                FONDOS BLINDADOS
+                POR PAGAR FIN DE MES
+              </span>
+              <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-md bg-amber-500/10 text-amber-800 dark:text-amber-300 shrink-0">
+                {fechaCorteFinDeMes}
               </span>
               <KpiInfoTrigger
                 onClick={() => setSelectedKpiExplainer('finanzas_fondos_blindados')}
-                title="Ver fórmula y desglose de partidas blindadas"
+                title="Ver fórmula y desglose de compromisos pendientes"
               />
             </div>
             <div className="p-2 rounded-lg bg-amber-500/10 text-amber-600 shrink-0">
               <Lock className="w-4 h-4 text-amber-600" />
             </div>
           </div>
-          <div className="my-3">
+          <div className="my-3 space-y-2">
             <div className="text-2xl font-extrabold text-foreground tracking-tight font-mono">
               {formatCurrency(totalBlindadoPendiente)}
             </div>
+            {totalBlindadoPendiente > 0 && (
+              <div className="space-y-1">
+                <div className="h-1.5 w-full rounded-full bg-amber-500/15 overflow-hidden">
+                  <div
+                    className={`h-full rounded-full transition-all ${
+                      porcentajeCoberturaHoy >= 100
+                        ? 'bg-emerald-500'
+                        : porcentajeCoberturaHoy >= 50
+                          ? 'bg-amber-500'
+                          : 'bg-rose-500'
+                    }`}
+                    style={{ width: `${Math.min(100, Math.max(0, porcentajeCoberturaHoy))}%` }}
+                  />
+                </div>
+                <div className="text-[11px] font-medium text-muted-foreground">
+                  {porcentajeCoberturaHoy.toFixed(1)}% cubierto con caja de hoy
+                </div>
+              </div>
+            )}
           </div>
           <div className="text-xs text-muted-foreground leading-normal">
             {desgloseBlindados}
           </div>
         </div>
 
-        {/* Tarjeta 3 - Gasto Libre Hoy (Capacidad Real) */}
-        <div className="bg-card border-2 border-emerald-500/30 rounded-2xl p-5 shadow-sm flex flex-col justify-between bg-gradient-to-br from-card to-emerald-500/5 group hover:border-emerald-500/60 transition-all">
-          <div className="flex items-center justify-between">
+        {/* Tarjeta 3 - Realidad proyectada a FIN DE MES (Post-pagos / Déficit real) */}
+        <div
+          className={cn(
+            'bg-card border-2 rounded-2xl p-5 shadow-sm flex flex-col justify-between transition-all group',
+            estadoFinDeMes === 'DEFICIT'
+              ? 'border-rose-500/40 bg-gradient-to-br from-card to-rose-500/5 hover:border-rose-500/70'
+              : estadoFinDeMes === 'AJUSTADO'
+                ? 'border-amber-500/40 bg-gradient-to-br from-card to-amber-500/5 hover:border-amber-500/70'
+                : 'border-emerald-500/30 bg-gradient-to-br from-card to-emerald-500/5 hover:border-emerald-500/60'
+          )}
+        >
+          <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 min-w-0">
-              <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-800 dark:text-emerald-300 truncate">
-                GASTO LIBRE HOY
+              <span
+                className={cn(
+                  'text-[11px] font-bold uppercase tracking-wider truncate',
+                  estadoFinDeMes === 'DEFICIT'
+                    ? 'text-rose-700 dark:text-rose-300'
+                    : estadoFinDeMes === 'AJUSTADO'
+                      ? 'text-amber-800 dark:text-amber-300'
+                      : 'text-emerald-800 dark:text-emerald-300'
+                )}
+              >
+                {estadoFinDeMes === 'CUBIERTO' ? 'GASTO LIBRE (FIN DE MES)' : 'PROYECCIÓN FIN DE MES'}
+              </span>
+              <span
+                className={cn(
+                  'text-[10px] font-semibold px-1.5 py-0.5 rounded-md shrink-0',
+                  estadoFinDeMes === 'DEFICIT'
+                    ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                    : estadoFinDeMes === 'AJUSTADO'
+                      ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                      : 'bg-emerald-500/15 text-emerald-800 dark:text-emerald-300'
+                )}
+              >
+                {estadoFinDeMes === 'DEFICIT'
+                  ? 'Déficit'
+                  : estadoFinDeMes === 'AJUSTADO'
+                    ? 'Ajustado'
+                    : 'Cubierto'}
               </span>
               <KpiInfoTrigger
                 onClick={() => setSelectedKpiExplainer('finanzas_gasto_libre')}
-                title="Ver fórmula y cálculo de liquidez neta disponible"
+                title="Ver fórmula de realidad hoy vs. proyección a fin de mes"
               />
             </div>
-            <div className="p-2 rounded-lg bg-emerald-500/10 text-emerald-700 shrink-0">
-              <Sparkles className="w-4 h-4 text-emerald-700" />
+            <div
+              className={cn(
+                'p-2 rounded-lg shrink-0',
+                estadoFinDeMes === 'DEFICIT'
+                  ? 'bg-rose-500/10 text-rose-600 dark:text-rose-400'
+                  : estadoFinDeMes === 'AJUSTADO'
+                    ? 'bg-amber-500/10 text-amber-600 dark:text-amber-400'
+                    : 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+              )}
+            >
+              {estadoFinDeMes === 'DEFICIT' ? (
+                <AlertTriangle className="w-4 h-4" />
+              ) : (
+                <Sparkles className="w-4 h-4" />
+              )}
             </div>
           </div>
+
           <div className="my-3">
-            <div className="text-2xl font-extrabold text-emerald-800 dark:text-emerald-300 tracking-tight font-mono">
-              {formatCurrency(gastoLibreHoy)}
+            <div
+              className={cn(
+                'text-2xl font-extrabold tracking-tight font-mono',
+                estadoFinDeMes === 'DEFICIT'
+                  ? 'text-rose-600 dark:text-rose-400'
+                  : estadoFinDeMes === 'AJUSTADO'
+                    ? 'text-amber-700 dark:text-amber-300'
+                    : 'text-emerald-800 dark:text-emerald-300'
+              )}
+            >
+              {formatCurrency(saldoProyectadoFinDeMes)}
             </div>
           </div>
-          <div className="text-xs font-semibold text-emerald-800 dark:text-emerald-300 leading-normal">
-            ✓ Disponible para compras sin tocar cuotas
+
+          <div className="space-y-0.5 text-xs leading-normal">
+            {estadoFinDeMes === 'DEFICIT' ? (
+              <>
+                <div className="font-semibold text-rose-700 dark:text-rose-300">
+                  Te faltan {formatCurrency(deficitFinDeMes)} para cubrir pagos de fin de mes
+                </div>
+                {cuentasPorCobrar > 0 && (
+                  <div className="text-[11px] text-muted-foreground">
+                    {faltanteConPorCobrar > 0
+                      ? `Cobrando ${formatCurrency(cuentasPorCobrar)} pendientes → faltarían ${formatCurrency(faltanteConPorCobrar)}`
+                      : `Cobrando ${formatCurrency(cuentasPorCobrar)} pendientes → cubres el mes (+${formatCurrency(saldoProyectadoConPorCobrar)} libre)`}
+                  </div>
+                )}
+              </>
+            ) : estadoFinDeMes === 'AJUSTADO' ? (
+              <div className="font-semibold text-amber-800 dark:text-amber-300">
+                Cubres exactamente los pagos de fin de mes (sin saldo libre)
+              </div>
+            ) : (
+              <div className="font-semibold text-emerald-800 dark:text-emerald-300">
+                {totalBlindadoPendiente > 0
+                  ? '✓ Disponible para compras tras cubrir cuotas de fin de mes'
+                  : '✓ Compromisos del mes pagados • 100% disponible'}
+              </div>
+            )}
           </div>
         </div>
 

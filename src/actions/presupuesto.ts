@@ -6,6 +6,10 @@ import { getActiveNegocioServer } from '@/lib/business-server'
 import { TipoNegocio } from '@/lib/business'
 import { revalidatePath } from 'next/cache'
 import { CategoriaInversion } from '@prisma/client'
+import {
+  calcularProyeccionTesoreria,
+  ProyeccionTesoreria
+} from '@/services/finance/tesoreria.service'
 
 export interface ColorRestockItem {
   id: string
@@ -132,6 +136,9 @@ export interface DatosPresupuestoTranquilidad {
   gastoDisponibleLibre: number
   partidasBlindadasResumen: PartidaBlindadaResumen[]
   partidasPlan: ItemPartidaPlan[]
+
+  // 7. Proyección Oficial de Tesorería (Realidad HOY vs. Realidad a FIN DE MES)
+  proyeccionTesoreria: ProyeccionTesoreria
 }
 
 function getPartidasDefault(): ItemPartidaPlan[] {
@@ -304,7 +311,7 @@ export async function getDatosPresupuestoTranquilidad(
   const totalIngresosCobrados = totalCobradoVentas + totalIngresosDirectos
 
   const totalEgresosAcumulados = inversiones.reduce((sum, e) => sum + Number(e.costoTotal || 0), 0)
-  const saldoActualCaja = Math.max(0, totalIngresosCobrados - totalEgresosAcumulados)
+  const saldoActualCaja = Number((totalIngresosCobrados - totalEgresosAcumulados).toFixed(2))
 
   const cuentasPorCobrar = pedidos.reduce((sum, p) => sum + Number(p.saldoPendiente || 0), 0)
 
@@ -616,11 +623,43 @@ export async function getDatosPresupuestoTranquilidad(
       montoPendiente: p.pagado ? 0 : Number(p.presupuesto || 0)
     }))
 
-  const totalBlindadoPendiente = partidasBlindadasResumen.reduce((sum, p) => sum + p.montoPendiente, 0)
-  const gastoDisponibleLibre = Math.max(0, saldoActualCaja - totalBlindadoPendiente)
+  // Garantizar que la cuota vigente del Préstamo BCP siempre figure en el resumen blindado
+  const tieneBcpEnResumen = partidasBlindadasResumen.some(
+    p =>
+      p.id === 'gasto-cuota-prestamo' ||
+      p.concepto.toLowerCase().includes('préstamo bcp') ||
+      p.concepto.toLowerCase().includes('cuota mensual de préstamo')
+  )
+  if (!tieneBcpEnResumen && prestamoInfo.saldoCapitalRestante > 0) {
+    partidasBlindadasResumen.unshift({
+      id: 'gasto-cuota-prestamo',
+      concepto: 'Cuota Mensual de Préstamo',
+      presupuesto: prestamoInfo.cuotaMensual,
+      pagado: prestamoInfo.pagadaEnPeriodo,
+      montoPendiente: prestamoInfo.pagadaEnPeriodo ? 0 : prestamoInfo.cuotaMensual
+    })
+  }
+
+  const fechaCorteFinDeMes = `${ultimoDia}/${String(targetMes + 1).padStart(2, '0')}/${targetAnio}`
+  const mesPeriodoLabel = `${nombreMes} ${targetAnio}`
+
+  const proyeccionTesoreria = calcularProyeccionTesoreria({
+    totalIngresosCobrados,
+    totalEgresosPagados: totalEgresosAcumulados,
+    cuentasPorCobrar,
+    partidasBlindadas: partidasBlindadasResumen.map(p => ({
+      ...p,
+      vencimiento: vencimientoMesActivo
+    })),
+    fechaCorteFinDeMes,
+    mesPeriodo: mesPeriodoLabel
+  })
+
+  const totalBlindadoPendiente = proyeccionTesoreria.pendienteFinDeMes
+  const gastoDisponibleLibre = proyeccionTesoreria.gastoLibreHoy
 
   return {
-    saldoActualCaja,
+    saldoActualCaja: proyeccionTesoreria.saldoHoy,
     totalIngresosCobrados,
     totalEgresosAcumulados,
     cuentasPorCobrar,
@@ -643,6 +682,7 @@ export async function getDatosPresupuestoTranquilidad(
     gastoDisponibleLibre,
     partidasBlindadasResumen,
     partidasPlan: planActualizado,
+    proyeccionTesoreria,
     mesActivo: nombreMes,
     anioActivo: targetAnio
   }
@@ -726,12 +766,16 @@ export async function calcularResumenBlindado(
     }))
 
   const totalBlindadoPendiente = partidasBlindadasResumen.reduce((sum, p) => sum + p.montoPendiente, 0)
-  const gastoDisponibleLibre = Math.max(0, saldoActualCaja - totalBlindadoPendiente)
+  const saldoProyectadoFinDeMes = Number((saldoActualCaja - totalBlindadoPendiente).toFixed(2))
+  const gastoDisponibleLibre = Number(Math.max(0, saldoProyectadoFinDeMes).toFixed(2))
+  const deficitFinDeMes = Number(Math.max(0, -saldoProyectadoFinDeMes).toFixed(2))
 
   return {
     saldoActualCaja,
     totalBlindadoMes: totalBlindadoPendiente,
     gastoDisponibleHoy: gastoDisponibleLibre,
+    saldoProyectadoFinDeMes,
+    deficitFinDeMes,
     cuotaPrestamoMensual: cuotaMensual,
     cuotaPrestamoPendiente: pagadaEnPeriodo ? 0 : cuotaMensual,
     totalPagadoPrestamoMes: montoPagadoTotal,
@@ -747,6 +791,9 @@ export async function getResumenBlindadoOficial(negocio?: TipoNegocio) {
     saldoActualCaja: datos.saldoActualCaja,
     totalBlindadoMes: datos.totalBlindadoPendiente,
     gastoDisponibleHoy: datos.gastoDisponibleLibre,
+    saldoProyectadoFinDeMes: datos.proyeccionTesoreria.saldoProyectadoFinDeMes,
+    deficitFinDeMes: datos.proyeccionTesoreria.deficitFinDeMes,
+    proyeccionTesoreria: datos.proyeccionTesoreria,
     cuotaPrestamoMensual: datos.prestamoInfo.cuotaMensual,
     cuotaPrestamoPendiente: datos.prestamoInfo.pagadaEnPeriodo ? 0 : datos.prestamoInfo.cuotaMensual,
     totalPagadoPrestamoMes: datos.prestamoInfo.montoPagadoTotal,

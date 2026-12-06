@@ -3,6 +3,7 @@ import { TipoNegocio } from '@/lib/business'
 import { getActiveNegocioServer } from '@/lib/business-server'
 import { isDateInRange } from '@/lib/date-utils'
 import { getDatosPresupuestoTranquilidad, ItemPartidaPlan } from '@/actions/presupuesto'
+import { ProyeccionTesoreria } from '@/services/finance/tesoreria.service'
 
 export interface FinancialSummaryDTO {
   totalCobradoVentas: number
@@ -13,6 +14,9 @@ export interface FinancialSummaryDTO {
   saldoNetoCaja: number
   totalBlindado: number
   gastoLibreHoy: number
+  saldoProyectadoFinDeMes: number
+  deficitFinDeMes: number
+  proyeccionTesoreria: ProyeccionTesoreria
   totalPedidos: number
   totalFlexible: number
   totalPlanificado: number
@@ -87,8 +91,11 @@ export class FinancialEngineService {
     const partidasBlindadas = (datosPresupuesto?.partidasPlan || []).filter((p: ItemPartidaPlan) => p.tipo === 'Blindado')
     const totalBlindado = datosPresupuesto?.totalBlindadoPendiente ?? Number(partidasBlindadas.reduce((sum: number, p: ItemPartidaPlan) => sum + (p.presupuesto || p.montoAgostoReal || 0), 0).toFixed(2))
 
-    // 7. Gasto libre
-    const gastoLibreHoy = datosPresupuesto?.gastoDisponibleLibre ?? Number(Math.max(0, saldoNetoCaja - totalBlindado).toFixed(2))
+    // 7. Gasto libre y proyección real a fin de mes (desde motor de tesorería)
+    const proyeccionTesoreria = datosPresupuesto.proyeccionTesoreria
+    const saldoProyectadoFinDeMes = proyeccionTesoreria?.saldoProyectadoFinDeMes ?? Number((saldoNetoCaja - totalBlindado).toFixed(2))
+    const gastoLibreHoy = proyeccionTesoreria?.gastoLibreHoy ?? Number(Math.max(0, saldoProyectadoFinDeMes).toFixed(2))
+    const deficitFinDeMes = proyeccionTesoreria?.deficitFinDeMes ?? Number(Math.max(0, -saldoProyectadoFinDeMes).toFixed(2))
 
     // 8. Totales presupuestarios
     const totalFlexible = Number((datosPresupuesto?.partidasPlan || [])
@@ -106,6 +113,9 @@ export class FinancialEngineService {
       saldoNetoCaja,
       totalBlindado,
       gastoLibreHoy,
+      saldoProyectadoFinDeMes,
+      deficitFinDeMes,
+      proyeccionTesoreria,
       totalPedidos: filteredPedidos.length,
       totalFlexible,
       totalPlanificado,

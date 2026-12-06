@@ -475,15 +475,16 @@ export async function getKpiExplanation(
 
     const inversionesAcumuladas = inversiones.filter((inv: any) => isDateInRange(inv.createdAt, null, to))
     const egresosTotales = inversionesAcumuladas.reduce((sum, inv: any) => sum + Number(inv.costoTotal || 0), 0)
+    const cuentasPorCobrarAcum = pedidos.reduce((sum: number, v: any) => sum + Number(v.saldoPendiente || 0), 0)
 
-    const saldoActualCaja = Math.max(0, (cobradoAcumulado + totalIngresosDirectos) - egresosTotales)
-    
-    const cuotaPrestamoMensual = blindado?.cuotaPrestamoMensual ?? 388.68
-    const reservaCapexMensual = blindado?.reservaCapexMensual ?? 878.00
-    const gastosFijosTaller = blindado?.gastosFijosTaller ?? 111.00
-    const totalBlindadoMes = blindado?.totalBlindadoMes ?? (cuotaPrestamoMensual + reservaCapexMensual + gastosFijosTaller)
-    
-    const gastoDisponibleHoy = Math.max(0, saldoActualCaja - totalBlindadoMes)
+    const proyeccion = blindado?.proyeccionTesoreria
+    const saldoActualCaja = Number(((cobradoAcumulado + totalIngresosDirectos) - egresosTotales).toFixed(2))
+    const totalBlindadoMes = proyeccion?.pendienteFinDeMes ?? blindado?.totalBlindadoMes ?? 0
+    const saldoProyectadoFinDeMes = Number((saldoActualCaja - totalBlindadoMes).toFixed(2))
+    const gastoDisponibleHoy = Math.max(0, saldoProyectadoFinDeMes)
+    const deficitFinDeMes = Math.max(0, -saldoProyectadoFinDeMes)
+    const faltanteConPorCobrar = Math.max(0, -Number(((saldoActualCaja + cuentasPorCobrarAcum) - totalBlindadoMes).toFixed(2)))
+    const partidasPendientes = (blindado?.partidasBlindadas || []).filter((p: any) => !p.pagado && p.montoPendiente > 0)
 
     const transacciones: KpiTransactionItem[] = [
       ...cobrosAcumulados.map(c => ({
@@ -515,15 +516,25 @@ export async function getKpiExplanation(
       }))
     ].sort((a, b) => new Date(b.fecha).getTime() - new Date(a.fecha).getTime())
 
+    const esDeficit = saldoProyectadoFinDeMes < 0
+    const valorMostrado =
+      kpiId === 'finanzas_gasto_libre'
+        ? saldoProyectadoFinDeMes < 0
+          ? `-${formatCurrency(Math.abs(saldoProyectadoFinDeMes))}`
+          : formatCurrency(saldoProyectadoFinDeMes)
+        : formatCurrency(gastoDisponibleHoy)
+
     return {
       kpiId,
-      titulo: 'Gasto Libre Disponible',
-      subtitulo: 'Capital líquido disponible en caja después de blindar los compromisos obligatorios del mes',
-      valorFormateado: formatCurrency(gastoDisponibleHoy),
-      rangoFechas: { from: null, to: to || null, descripcion: to ? `Acumulado hasta el ${formatFechaEvolucion(to)}` : 'Saldo acumulado actual' },
-      formulaMatematica: 'Gasto Libre = Saldo Acumulado en Caja - Total Fondos Blindados Pendientes',
+      titulo: kpiId === 'finanzas_gasto_libre' ? 'Proyección a Fin de Mes (Post-Compromisos)' : 'Gasto Libre Disponible',
+      subtitulo: esDeficit
+        ? `Realidad proyectada tras descontar compromisos pendientes de fin de mes: faltan ${formatCurrency(deficitFinDeMes)}`
+        : 'Capital líquido que quedará libre después de pagar los compromisos pendientes del mes',
+      valorFormateado: valorMostrado,
+      rangoFechas: { from: null, to: to || null, descripcion: to ? `Acumulado hasta el ${formatFechaEvolucion(to)}` : 'Realidad Hoy vs. Fin de Mes' },
+      formulaMatematica: 'Saldo Fin de Mes = Caja Real Hoy - Compromisos Pendientes del Mes',
       explicacionConceptual:
-        'Es la regla de oro de tranquilidad financiera del taller: evalúa el saldo acumulado real que existe en cuentas y caja (todas las cobranzas y aportes históricos menos todos los egresos realizados hasta la fecha de corte), y reserva las partidas blindadas obligatorias del mes (Préstamo BCP, Capex y Costos Fijos). El remanente positivo es la liquidez real disponible para reinvertir o gastar.',
+        'Separa tus dos realidades financieras: (1) tu Caja Real Hoy, que es el efectivo físico que tienes ahora mismo antes de pagar cuotas futuras, y (2) tu Proyección a Fin de Mes, que resta los compromisos aún pendientes (como la cuota BCP y luz). Si el resultado es negativo, indica exactamente cuánto te falta generar antes de fin de mes; cuando pagues cada compromiso, bajará tu caja y saldrá de pendientes sin restarse doble.',
       pasosCalculo: [
         {
           paso: 1,
@@ -539,40 +550,59 @@ export async function getKpiExplanation(
         },
         {
           paso: 3,
-          descripcion: 'Restar todas las compras de insumos, equipamiento y egresos acumulados hasta la fecha.',
-          operacion: '∑ Egresos acumulados',
+          descripcion: 'Restar todas las compras de insumos, equipamiento y egresos ya pagados.',
+          operacion: '∑ Egresos pagados',
           resultadoParcial: `-${formatCurrency(egresosTotales)}`
         },
         {
           paso: 4,
-          descripcion: 'Saldo acumulado real disponible en caja a la fecha.',
+          descripcion: 'Realidad a día de HOY: saldo físico actual en caja/banco (sin restar pagos futuros).',
           operacion: `(${formatCurrency(cobradoAcumulado)} + ${formatCurrency(totalIngresosDirectos)}) - ${formatCurrency(egresosTotales)}`,
           resultadoParcial: formatCurrency(saldoActualCaja)
         },
         {
           paso: 5,
-          descripcion: 'Descontar la reserva mensual blindada pendiente (Préstamo + Capex + Costos Fijos).',
+          descripcion: 'Restar compromisos blindados aún pendientes por pagar a fin de mes.',
           operacion: `-${formatCurrency(totalBlindadoMes)}`,
-          resultadoParcial: `Blindado: ${formatCurrency(totalBlindadoMes)}`
+          resultadoParcial: `Por pagar: ${formatCurrency(totalBlindadoMes)}`
         },
         {
           paso: 6,
-          descripcion: 'Gasto libre disponible hoy para operar sin descapitalizarse.',
-          operacion: `max(0, ${formatCurrency(saldoActualCaja)} - ${formatCurrency(totalBlindadoMes)})`,
-          resultadoParcial: formatCurrency(gastoDisponibleHoy)
+          descripcion: esDeficit
+            ? 'Déficit proyectado a fin de mes si no ingresan más cobros antes del vencimiento.'
+            : 'Saldo libre real que te quedará tras cubrir tus pagos de fin de mes.',
+          operacion: `${formatCurrency(saldoActualCaja)} - ${formatCurrency(totalBlindadoMes)}`,
+          resultadoParcial: saldoProyectadoFinDeMes < 0
+            ? `-${formatCurrency(Math.abs(saldoProyectadoFinDeMes))}`
+            : formatCurrency(saldoProyectadoFinDeMes)
         }
       ],
       resumenMetricas: [
-        { etiqueta: 'Gasto Libre Hoy', valor: formatCurrency(gastoDisponibleHoy), tipo: gastoDisponibleHoy > 0 ? 'positivo' : 'negativo' },
-        { etiqueta: 'Saldo Actual en Caja', valor: formatCurrency(saldoActualCaja), tipo: 'destacado' },
-        { etiqueta: 'Total Blindado Mes', valor: formatCurrency(totalBlindadoMes), tipo: 'negativo' },
-        { etiqueta: '• Cuota Préstamo', valor: formatCurrency(cuotaPrestamoMensual), tipo: 'neutro' },
-        { etiqueta: '• Reserva Capex', valor: formatCurrency(reservaCapexMensual), tipo: 'neutro' },
-        { etiqueta: '• Gastos Fijos Taller', valor: formatCurrency(gastosFijosTaller), tipo: 'neutro' }
+        {
+          etiqueta: esDeficit ? 'Déficit a Fin de Mes' : 'Gasto Libre Post-Pagos',
+          valor: esDeficit ? `-${formatCurrency(deficitFinDeMes)}` : formatCurrency(gastoDisponibleHoy),
+          tipo: esDeficit ? 'negativo' : 'positivo'
+        },
+        { etiqueta: 'Caja Real Hoy', valor: formatCurrency(saldoActualCaja), tipo: 'destacado' },
+        { etiqueta: 'Por Pagar Fin de Mes', valor: formatCurrency(totalBlindadoMes), tipo: totalBlindadoMes > 0 ? 'negativo' : 'positivo' },
+        ...(cuentasPorCobrarAcum > 0
+          ? [{
+              etiqueta: faltanteConPorCobrar > 0 ? 'Faltante si Cobras Pendientes' : 'Libre si Cobras Pendientes',
+              valor: faltanteConPorCobrar > 0
+                ? `-${formatCurrency(faltanteConPorCobrar)}`
+                : formatCurrency((saldoActualCaja + cuentasPorCobrarAcum) - totalBlindadoMes),
+              tipo: (faltanteConPorCobrar > 0 ? 'negativo' : 'positivo') as 'negativo' | 'positivo'
+            }]
+          : []),
+        ...partidasPendientes.map((p: any) => ({
+          etiqueta: `• ${p.concepto}`,
+          valor: formatCurrency(Number(p.montoPendiente || 0)),
+          tipo: 'neutro' as const
+        }))
       ],
       transaccionesDetalle: transacciones,
       totalTransacciones: transacciones.length,
-      notaAuditoria: 'El saldo de caja refleja el flujo acumulado histórico a la fecha de corte, protegiendo las reservas obligatorias del mes.'
+      notaAuditoria: 'Al registrar el pago de un compromiso a fin de mes, se descuenta de Caja Real Hoy y sale automáticamente de Por Pagar Fin de Mes (nunca se descuenta doble).'
     }
   }
 
@@ -888,50 +918,47 @@ export async function getKpiExplanation(
   // 9. FINANZAS: SALDO NETO EN CAJA & FONDOS BLINDADOS
   // =========================================================================
   if (kpiId === 'finanzas_saldo_caja') {
-    const totalCobradoVentas = cobrosEnRango.reduce((sum, c) => sum + c.monto, 0)
-    const totalIngresosDirectos = filteredIngresosDirectos.reduce((sum, i: any) => sum + Number(i.monto || 0), 0)
-    const egresosTotales = filteredInversiones.reduce((sum, inv: any) => sum + Number(inv.costoTotal || 0), 0)
-    const saldoNetoCaja = (totalCobradoVentas + totalIngresosDirectos) - egresosTotales
+    const proyeccion = blindado?.proyeccionTesoreria
+    const totalIngresosCobrados = proyeccion?.totalIngresosCobrados ?? (cobrosEnRango.reduce((sum, c) => sum + c.monto, 0) + filteredIngresosDirectos.reduce((sum, i: any) => sum + Number(i.monto || 0), 0))
+    const egresosTotales = proyeccion?.totalEgresosPagados ?? filteredInversiones.reduce((sum, inv: any) => sum + Number(inv.costoTotal || 0), 0)
+    const saldoNetoCaja = proyeccion?.saldoHoy ?? (totalIngresosCobrados - egresosTotales)
 
     return {
       kpiId,
-      titulo: 'Saldo Neto en Caja',
-      subtitulo: 'Liquidez contable resultante entre entradas y salidas del período',
-      valorFormateado: formatCurrency(saldoNetoCaja),
-      rangoFechas: { from: from || null, to: to || null, descripcion: rangoDescripcion },
-      formulaMatematica: 'Saldo Neto = (Cobranzas de Pedidos + Ingresos Directos) - Egresos Totales',
+      titulo: 'Caja Real Hoy (Saldo Neto)',
+      subtitulo: 'Dinero físico disponible hoy en cuentas/caja antes de pagar compromisos futuros de fin de mes',
+      valorFormateado: saldoNetoCaja < 0 ? `-${formatCurrency(Math.abs(saldoNetoCaja))}` : formatCurrency(saldoNetoCaja),
+      rangoFechas: { from: null, to: to || null, descripcion: 'Acumulado real a día de hoy' },
+      formulaMatematica: 'Caja Real Hoy = Ingresos Cobrados Acumulados - Egresos Ya Pagados',
       explicacionConceptual:
-        'Representa el balance de caja real en el período auditado. Todo sol ingresado en efectivo menos todo sol desembolsado para compras de insumos, herramientas o costos operativos.',
+        'Representa tu realidad financiera a día de hoy: todo el dinero que ya entró en efectivo/banco menos todo lo que ya salió. No descuenta compromisos futuros (como la cuota BCP o luz aún por pagar a fin de mes).',
       pasosCalculo: [
         {
           paso: 1,
-          descripcion: 'Entradas por cobranzas de ventas y pedidos en efectivo.',
-          operacion: '∑ Cobros',
-          resultadoParcial: formatCurrency(totalCobradoVentas)
+          descripcion: 'Total de ingresos cobrados acumulados (ventas cobradas + ingresos directos).',
+          operacion: '∑ Ingresos Cobrados',
+          resultadoParcial: formatCurrency(totalIngresosCobrados)
         },
         {
           paso: 2,
-          descripcion: 'Entradas por aportes o ingresos directos.',
-          operacion: '∑ Ingresos Directos',
-          resultadoParcial: formatCurrency(totalIngresosDirectos)
-        },
-        {
-          paso: 3,
-          descripcion: 'Salidas y egresos registrados en el período.',
-          operacion: '∑ Egresos',
+          descripcion: 'Total de egresos ya desembolsados acumulados.',
+          operacion: '∑ Egresos Pagados',
           resultadoParcial: `-${formatCurrency(egresosTotales)}`
         },
         {
-          paso: 4,
-          descripcion: 'Resultado neto en caja.',
-          operacion: `(${formatCurrency(totalCobradoVentas)} + ${formatCurrency(totalIngresosDirectos)}) - ${formatCurrency(egresosTotales)}`,
-          resultadoParcial: formatCurrency(saldoNetoCaja)
+          paso: 3,
+          descripcion: 'Realidad a día de hoy en caja y banco.',
+          operacion: `${formatCurrency(totalIngresosCobrados)} - ${formatCurrency(egresosTotales)}`,
+          resultadoParcial: saldoNetoCaja < 0 ? `-${formatCurrency(Math.abs(saldoNetoCaja))}` : formatCurrency(saldoNetoCaja)
         }
       ],
       resumenMetricas: [
-        { etiqueta: 'Saldo Neto', valor: formatCurrency(saldoNetoCaja), tipo: saldoNetoCaja >= 0 ? 'positivo' : 'negativo' },
-        { etiqueta: 'Ingresos Totales', valor: formatCurrency(totalCobradoVentas + totalIngresosDirectos), tipo: 'positivo' },
-        { etiqueta: 'Egresos Totales', valor: formatCurrency(egresosTotales), tipo: 'negativo' }
+        { etiqueta: 'Caja Real Hoy', valor: saldoNetoCaja < 0 ? `-${formatCurrency(Math.abs(saldoNetoCaja))}` : formatCurrency(saldoNetoCaja), tipo: saldoNetoCaja >= 0 ? 'positivo' : 'negativo' },
+        { etiqueta: 'Ingresos Cobrados', valor: formatCurrency(totalIngresosCobrados), tipo: 'positivo' },
+        { etiqueta: 'Egresos Pagados', valor: formatCurrency(egresosTotales), tipo: 'negativo' },
+        ...(proyeccion && proyeccion.cuentasPorCobrar > 0
+          ? [{ etiqueta: 'Por Cobrar', valor: formatCurrency(proyeccion.cuentasPorCobrar), tipo: 'neutro' as const }]
+          : [])
       ],
       transaccionesDetalle: [],
       totalTransacciones: 0
@@ -939,31 +966,50 @@ export async function getKpiExplanation(
   }
 
   if (kpiId === 'finanzas_fondos_blindados') {
-    const cuotaPrestamoMensual = blindado?.cuotaPrestamoMensual ?? 388.68
-    const reservaCapexMensual = blindado?.reservaCapexMensual ?? 878.00
-    const gastosFijosTaller = blindado?.gastosFijosTaller ?? 111.00
-    const totalBlindadoMes = blindado?.totalBlindadoMes ?? (cuotaPrestamoMensual + reservaCapexMensual + gastosFijosTaller)
+    const proyeccion = blindado?.proyeccionTesoreria
+    const totalBlindadoMes = proyeccion?.pendienteFinDeMes ?? blindado?.totalBlindadoMes ?? 0
+    const partidasPendientes = proyeccion?.desglosePendiente ?? []
 
     return {
       kpiId,
-      titulo: 'Fondos Blindados del Mes',
-      subtitulo: 'Compromisos de pago obligatorios que no pueden ser gastados libremente',
+      titulo: 'Por Pagar a Fin de Mes (Fondos Blindados)',
+      subtitulo: 'Compromisos fijos obligatorios del mes que aún no han salido de caja',
       valorFormateado: formatCurrency(totalBlindadoMes),
-      rangoFechas: { from: from || null, to: to || null, descripcion: 'Presupuesto Mensual Activo' },
-      formulaMatematica: 'Fondos Blindados = Cuota Préstamo + Reserva Capex + Gastos Fijos de Taller',
+      rangoFechas: { from: from || null, to: to || null, descripcion: proyeccion ? `Vence ${proyeccion.fechaCorteFinDeMes}` : 'Presupuesto Mensual Activo' },
+      formulaMatematica: 'Por Pagar Fin de Mes = ∑ Compromisos Blindados No Pagados del Mes',
       explicacionConceptual:
-        'Es el colchón de seguridad financiero que garantiza la continuidad del taller: amortización de deuda, depreciación de maquinaria y servicios básicos fijos.',
-      pasosCalculo: [
-        { paso: 1, descripcion: 'Cuota obligatoria mensual de préstamo financiero.', resultadoParcial: formatCurrency(cuotaPrestamoMensual) },
-        { paso: 2, descripcion: 'Reserva mensual para Capex y reemplazo de maquinaria/repuestos.', resultadoParcial: formatCurrency(reservaCapexMensual) },
-        { paso: 3, descripcion: 'Gastos fijos presupuestados para servicios del taller.', resultadoParcial: formatCurrency(gastosFijosTaller) },
-        { paso: 4, descripcion: 'Suma total obligatoria reservada.', operacion: `${formatCurrency(cuotaPrestamoMensual)} + ${formatCurrency(reservaCapexMensual)} + ${formatCurrency(gastosFijosTaller)}`, resultadoParcial: formatCurrency(totalBlindadoMes) }
-      ],
+        'Agrupa únicamente las obligaciones fijas que aún debes pagar este mes (cuota de banco, luz, internet, etc.). Cuando registras el pago de cada una, sale de esta tarjeta y pasa a Egresos reales para evitar restarlo doble.',
+      pasosCalculo: partidasPendientes.length > 0
+        ? [
+            ...partidasPendientes.map((p, idx) => ({
+              paso: idx + 1,
+              descripcion: `${p.concepto} (pendiente de pago este mes).`,
+              resultadoParcial: formatCurrency(p.monto)
+            })),
+            {
+              paso: partidasPendientes.length + 1,
+              descripcion: 'Total pendiente por desembolsar antes de fin de mes.',
+              operacion: partidasPendientes.map(p => formatCurrency(p.monto)).join(' + '),
+              resultadoParcial: formatCurrency(totalBlindadoMes)
+            }
+          ]
+        : [
+            {
+              paso: 1,
+              descripcion: 'Todos los compromisos blindados del mes actual ya fueron pagados.',
+              resultadoParcial: formatCurrency(0)
+            }
+          ],
       resumenMetricas: [
-        { etiqueta: 'Total Blindado', valor: formatCurrency(totalBlindadoMes), tipo: 'destacado' },
-        { etiqueta: 'Cuota Préstamo', valor: formatCurrency(cuotaPrestamoMensual), tipo: 'neutro' },
-        { etiqueta: 'Reserva Capex', valor: formatCurrency(reservaCapexMensual), tipo: 'neutro' },
-        { etiqueta: 'Gastos Fijos', valor: formatCurrency(gastosFijosTaller), tipo: 'neutro' }
+        { etiqueta: 'Total Por Pagar', valor: formatCurrency(totalBlindadoMes), tipo: 'destacado' },
+        ...(proyeccion
+          ? [{ etiqueta: 'Cobertura con Caja Hoy', valor: `${proyeccion.porcentajeCoberturaHoy}%`, tipo: (proyeccion.porcentajeCoberturaHoy >= 100 ? 'positivo' : 'negativo') as 'positivo' | 'negativo' }]
+          : []),
+        ...partidasPendientes.map(p => ({
+          etiqueta: p.concepto,
+          valor: formatCurrency(p.monto),
+          tipo: 'neutro' as const
+        }))
       ],
       transaccionesDetalle: [],
       totalTransacciones: 0
